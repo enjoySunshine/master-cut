@@ -43,6 +43,24 @@ export interface FlacUpdate {
 }
 
 /**
+ * Rewrite plan that fits inside the existing FLAC metadata region.
+ *
+ * When the new blocks are no larger than the current ones plus their padding,
+ * the metadata can be overwritten in place: the audio payload keeps its file
+ * offset and its bytes are never copied.
+ */
+export interface FlacInPlacePatch {
+  /** File offset at which the `fLaC` marker starts, skipping any ID3 prefix. */
+  metadataOffset: number;
+  /** Serialized metadata region, exactly as long as the original region. */
+  metadata: Uint8Array;
+  /** Padding bytes contained in the replacement metadata region. */
+  paddingBytes: number;
+}
+
+const BLOCK_HEADER_SIZE = 4;
+
+/**
  * Parse the FLAC metadata block chain. Audio frames are not parsed.
  */
 export async function parseFlac(source: ByteSource): Promise<ParsedFlac> {
@@ -124,10 +142,108 @@ export async function buildFlacUpdate(
   patch: InternalPatch,
   options: WriteOptions = {}
 ): Promise<FlacUpdate> {
-  const parsed = await parseFlac(source);
+  const { parsed, blocks } = await buildFlacBlocks(source, patch);
   const id3Prefix = options.stripFlacId3 ? new Uint8Array(0) : parsed.id3Prefix;
   const paddingTarget = validatePadding(options.padding);
 
+  const oldMetadataSize = parsed.audioOffset - parsed.id3Prefix.length;
+  const nonPadding = blocks.filter(block => block.type !== BLOCK_TYPE.PADDING);
+  const nonPaddingSize =
+    BLOCK_HEADER_SIZE + nonPadding.reduce((sum, block) => sum + BLOCK_HEADER_SIZE + block.data.length, 0);
+  const padding = calculatePadding(oldMetadataSize, nonPaddingSize, paddingTarget);
+
+  if (padding.length > 0) {
+    nonPadding.push({ type: BLOCK_TYPE.PADDING, data: padding });
+  }
+
+  const metadata = serializeFlac(id3Prefix, nonPadding);
+  return {
+    id3Prefix,
+    blocks: nonPadding,
+    metadata,
+    audioOffset: parsed.audioOffset,
+    audioLength: parsed.audioLength,
+    paddingBytes: padding.length,
+    bytesWritten: metadata.length + parsed.audioLength
+  };
+}
+
+/**
+ * Plan an in-place metadata rewrite when the patch fits in the existing
+ * metadata region, or return `undefined` when the audio payload would have to
+ * move.
+ *
+ * Only files that already contain a PADDING block are eligible: the rewrite
+ * spends the existing slack and never invents padding, so a file without
+ * padding keeps the ordinary (possibly shrinking) full-rewrite behaviour.
+ * The replacement region keeps the original length, so the audio frames stay
+ * at their file offsets and any unused space remains a PADDING block. A
+ * too-small PADDING block, an explicit `padding: 0` (remove padding), or a
+ * `padding` target the region cannot meet forces a full rewrite instead.
+ */
+export async function planInPlaceFlacPatch(
+  source: ByteSource,
+  patch: InternalPatch,
+  options: WriteOptions = {}
+): Promise<FlacInPlacePatch | undefined> {
+  if (options.stripFlacId3) {
+    // Stripping an ID3 prefix always moves the FLAC stream.
+    return undefined;
+  }
+  const { parsed, blocks } = await buildFlacBlocks(source, patch);
+
+  // In-place editing only spends slack that already exists as a PADDING block.
+  // A file without padding keeps the full-rewrite behaviour (the file may
+  // shrink when the tags shrink), and an explicit padding target of zero asks
+  // for padding to be removed.
+  const hasPadding = parsed.blocks.some(block => block.type === BLOCK_TYPE.PADDING);
+  if (!hasPadding || options.padding === 0) {
+    return undefined;
+  }
+
+  const metadataOffset = parsed.id3Prefix.length;
+  const oldMetadataSize = parsed.audioOffset - metadataOffset;
+  const nonPadding = blocks.filter(block => block.type !== BLOCK_TYPE.PADDING);
+  const replacementSize = 4 + nonPadding.reduce((sum, block) => sum + BLOCK_HEADER_SIZE + block.data.length, 0);
+
+  if (replacementSize > oldMetadataSize) {
+    return undefined;
+  }
+  const slack = oldMetadataSize - replacementSize;
+  if (slack !== 0 && slack < BLOCK_HEADER_SIZE) {
+    // The leftover bytes cannot hold a valid PADDING block header.
+    return undefined;
+  }
+
+  // Slack 0 fills the region exactly; otherwise the PADDING header consumes
+  // four bytes and the rest is zero padding data (a zero-length block still
+  // occupies its four-byte header).
+  const paddingLength = slack === 0 ? 0 : slack - BLOCK_HEADER_SIZE;
+  if (paddingLength > 0xffffff) {
+    // One metadata block cannot absorb the whole region; a full rewrite is needed.
+    return undefined;
+  }
+  if (options.padding !== undefined && paddingLength < options.padding) {
+    // The requested padding target cannot be met without relocating the audio.
+    return undefined;
+  }
+
+  const plannedBlocks =
+    slack >= BLOCK_HEADER_SIZE
+      ? [...nonPadding, { type: BLOCK_TYPE.PADDING, data: new Uint8Array(paddingLength) }]
+      : nonPadding;
+  const metadata = serializeFlac(new Uint8Array(0), plannedBlocks);
+  if (metadata.length !== oldMetadataSize) {
+    return undefined;
+  }
+  return { metadataOffset, metadata, paddingBytes: paddingLength };
+}
+
+async function buildFlacBlocks(
+  source: ByteSource,
+  patch: InternalPatch
+): Promise<{ parsed: ParsedFlac; blocks: FlacBlock[] }> {
+  const parsed = await parseFlac(source);
   let blocks = parsed.blocks.map(block => ({ type: block.type, data: block.data }));
   const commentIndex = blocks.findIndex(block => block.type === BLOCK_TYPE.VORBIS_COMMENT);
 
@@ -154,26 +270,7 @@ export async function buildFlacUpdate(
   }
 
   blocks = applyPicturePatch(blocks, pictures);
-
-  const oldMetadataSize = parsed.audioOffset - parsed.id3Prefix.length;
-  const nonPadding = blocks.filter(block => block.type !== BLOCK_TYPE.PADDING);
-  const nonPaddingSize = 4 + nonPadding.reduce((sum, block) => sum + 4 + block.data.length, 0);
-  const padding = calculatePadding(oldMetadataSize, nonPaddingSize, paddingTarget);
-
-  if (padding.length > 0) {
-    nonPadding.push({ type: BLOCK_TYPE.PADDING, data: padding });
-  }
-
-  const metadata = serializeFlac(id3Prefix, nonPadding);
-  return {
-    id3Prefix,
-    blocks: nonPadding,
-    metadata,
-    audioOffset: parsed.audioOffset,
-    audioLength: parsed.audioLength,
-    paddingBytes: padding.length,
-    bytesWritten: metadata.length + parsed.audioLength
-  };
+  return { parsed, blocks };
 }
 
 function hasNativePicture(native: TagPatch['native']): boolean {

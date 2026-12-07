@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { patchFileRegion } from './core/patch-writer.js';
 import { assertPatch, buildUpdate } from './core/shared.js';
 import { openSource } from './core/source.js';
 import type { CommonTags, TagPatch, WriteOptions, WriteResult } from './core/types.js';
@@ -191,14 +192,20 @@ export async function writeFileTags(
     const normalized = normalizeCommonPatch(patch);
     const source = await openSource(filePath);
     try {
-      const update = await buildUpdate(source, normalized, options);
-      const result = await writeChunks(filePath, source, update.chunks, {
-        atomic: options.atomic ?? true,
-        stageToFile: update.stageToFile,
-        backup: options.backup ?? false,
-        dryRun: options.dryRun ?? false,
-        beforeReplace: () => source.close()
-      });
+      const update = await buildUpdate(source, normalized, { ...options, allowInPlace: true });
+      const result = update.inPlace
+        ? await patchFileRegion(filePath, source, update.inPlace, {
+            backup: options.backup ?? false,
+            dryRun: options.dryRun ?? false,
+            beforeReplace: () => source.close()
+          })
+        : await writeChunks(filePath, source, update.chunks, {
+            atomic: options.atomic ?? true,
+            stageToFile: update.stageToFile,
+            backup: options.backup ?? false,
+            dryRun: options.dryRun ?? false,
+            beforeReplace: () => source.close()
+          });
       if (!options.dryRun) {
         snapshot?.recordSave(normalized.movementIndex);
         snapshot?.recordChapters(normalized.chapters);

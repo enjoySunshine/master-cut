@@ -12,6 +12,24 @@ export interface WriteUpdate {
   paddingBytes: number;
   /** Stage on disk even for non-atomic file updates. */
   stageToFile?: boolean;
+  /** In-place metadata rewrite that leaves the audio payload at its offsets. */
+  inPlace?: {
+    /** File offset at which the replacement metadata region starts. */
+    offset: number;
+    /** Replacement metadata region, exactly matching the original length. */
+    data: Uint8Array;
+  };
+}
+
+/**
+ * Internal build options.
+ *
+ * `allowInPlace` is set only by the on-disk writer: buffer and browser entry
+ * points always assemble a complete output, while a file can patch its
+ * metadata region without copying the audio payload.
+ */
+export interface BuildUpdateOptions extends WriteOptions {
+  allowInPlace?: boolean;
 }
 
 /**
@@ -22,7 +40,7 @@ export interface WriteUpdate {
 export async function buildUpdate(
   source: ByteSource,
   patch: InternalPatch,
-  options: WriteOptions
+  options: BuildUpdateOptions
 ): Promise<WriteUpdate> {
   const format = await detectFormat(source);
   assertSupported(format);
@@ -56,13 +74,29 @@ export async function buildUpdate(
   if (format === 'flac' && options.replaceId3) {
     throw new UnsupportedFeatureError('replaceId3 is only supported for MP3, ADTS AAC and WAV');
   }
-  const update =
-    format === 'flac'
-      ? {
-          ...(await (await import('../flac/flac.js')).buildFlacUpdate(source, patch, options)),
-          format: 'flac' as const
-        }
-      : await (await import('../id3v2/id3v2.js')).buildId3Update(source, patch, options);
+  if (format === 'flac') {
+    const flac = await import('../flac/flac.js');
+    if (options.allowInPlace) {
+      const inPlace = await flac.planInPlaceFlacPatch(source, patch, options);
+      if (inPlace) {
+        // The replacement region has the same length as the original, so the
+        // audio payload is overwritten neither here nor by the file writer.
+        return {
+          format: 'flac',
+          chunks: [],
+          paddingBytes: inPlace.paddingBytes,
+          inPlace: { offset: inPlace.metadataOffset, data: inPlace.metadata }
+        };
+      }
+    }
+    const update = await flac.buildFlacUpdate(source, patch, options);
+    return {
+      format: 'flac' as const,
+      chunks: [update.metadata, { source, offset: update.audioOffset, length: update.audioLength }],
+      paddingBytes: update.paddingBytes
+    };
+  }
+  const update = await (await import('../id3v2/id3v2.js')).buildId3Update(source, patch, options);
   return {
     format: update.format,
     chunks: [update.metadata, { source, offset: update.audioOffset, length: update.audioLength }],
